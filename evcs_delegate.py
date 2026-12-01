@@ -202,23 +202,10 @@ class EVCSDelegate():
 		"""
 
 		#get all transitions (and their connected states) we have as an option from where we are.
-		eligible_operationmodes:dict[str, OMBCOperationMode] = {}
+		eligible_ids:set[str] = {self.ombc_active_operation_mode.id} #the active mode is always eligible.
 		for transition in self.ombc_system_description.transitions:
 			if transition.from_ == self.ombc_active_operation_mode.id:
-				#we have a transition from where we are. Check, if this is the one we need to approach our setpoint.
-				eligible_operationmodes[transition.to] = None
-
-		#if there is an active mode, that one is always eligible to be selected as well.
-
-		#find the operation modes.
-		for op_mode_id, _ in eligible_operationmodes.items():
-			for op_mode in self.ombc_system_description.operation_modes:
-				if op_mode.id == op_mode_id:
-					eligible_operationmodes[op_mode_id] = op_mode
-					break
-
-		#Now, we should have all the op-modes. current is valid as well.
-		eligible_operationmodes[self.ombc_active_operation_mode.id] = self.ombc_active_operation_mode
+				eligible_ids.add(transition.to)
 
 		#check which mode matches best.
 		next_mode = None
@@ -226,33 +213,37 @@ class EVCSDelegate():
 		next_mode_delta = 99999
 		next_omf = None
 
-		for op_mode_id, op_mode in eligible_operationmodes.items():
+		#iterate the system description's modes: they are sorted by power (highest first) when a model
+		#update is received. On equal deltas the strict '<' below keeps the higher-power mode.
+		for op_mode in self.ombc_system_description.operation_modes:
+			if op_mode.id not in eligible_ids:
+				continue
+
 			# get min and max totals of each mode.
 			p_min = sum([p.start_of_range for p in op_mode.power_ranges])
 			p_max = sum([p.end_of_range for p in op_mode.power_ranges])
 
-			# Regular model: Concrete Steps per A.
 			if p_min == p_max:
-				if op_mode is not None:
-					delta = abs(p_max - self.power_setpoint)
-					if delta < next_mode_delta:
-						next_mode_delta = delta
-						next_mode = op_mode
-						next_omf = 1.0 #fixed
-						next_mode_is_discrete = True
-
+				# Regular model: Concrete Steps per A.
+				delta = abs(p_max - self.power_setpoint)
+				omf = 1.0 #fixed
+				is_discrete = True
 			else:
-				#this state is a power-range. We can enter it, when suitable, but need to send a adjusted
-				#operation_mode_factor to let the evces know what it maximum should consume.
-				#modes are ordered by power. so we will keep searching next_mode until we find the least with
-				#the highest minimum we exceed. next_omf needs to be limited 1 then as it may end lower
-				#than the desired setpoint.
-				if p_min <= self.power_setpoint:
-					next_mode = op_mode
-					next_mode_delta = 0 #we can only assume to be spot on as the range covers our desired setpoint.
-					next_omf = min(round((self.power_setpoint - p_min) / (p_max-p_min) if (p_max-p_min) > 0 else 0, 2), 1)
-					next_mode_is_discrete = False
-					break #we can stop looking further, modes are sorted by power, when a model update is received.
+				#this state is a power-range. Clamp our setpoint into it and send an adjusted
+				#operation_mode_factor to let the evcs know what it should consume at most.
+				clamped = min(max(self.power_setpoint, p_min), p_max)
+				omf = min(round((clamped - p_min) / (p_max - p_min), 2), 1)
+				delta = abs(clamped - self.power_setpoint)
+				is_discrete = False
+
+			if delta < next_mode_delta:
+				next_mode_delta = delta
+				next_mode = op_mode
+				next_omf = omf
+				next_mode_is_discrete = is_discrete
+
+			if delta == 0:
+				break #spot on, nothing can be better.
 
 		if next_mode is None:
 			logger.warning("{} | Unable to find a operation-mode close to {}W".format(self.unique_identifier, self.power_setpoint))

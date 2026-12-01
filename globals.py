@@ -6,7 +6,7 @@ from helper import Configurable
 from enum import Enum, IntFlag
 import logging
 
-VERSION = "1.0.9"
+VERSION = "1.0.9" #2026-12-01
 BRANCH = ""
 
 class Mode(int, Enum):

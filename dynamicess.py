@@ -1251,10 +1251,33 @@ if __name__ == "__main__":
 	logger.setLevel(logging.DEBUG if args.debug else logging.INFO)
 	logger.debug("Startup args: dbus='{}', debug={}".format(args.dbus, args.debug))
 
-	logger.debug("Using dbus lib {}".format(
-		BusType.__module__.split('.')[0]))
-
 	logger.info(f"Starting Dynamic ESS Version {VERSION}{('-' + BRANCH) if BRANCH else ''}")
+
+	try:
+		import s2python
+		from importlib.metadata import distributions
+		s2python_location = os.path.dirname(os.path.abspath(s2python.__file__))
+		# Resolve the version from metadata located next to the actually imported package,
+		# so a locally dropped-in copy is not reported with the site-packages version.
+		# Note: s2python.__version__ is resolved by importlib.metadata against *any* installed
+		# s2-python dist, so it is not trustworthy when a dropped-in copy shadows site-packages.
+		s2python_version = None
+		for dist in distributions(path=[os.path.dirname(s2python_location)]):
+			if dist.metadata["Name"] and dist.metadata["Name"].lower().replace("_", "-") == "s2-python":
+				if os.path.abspath(str(dist.locate_file("s2python"))) == s2python_location:
+					s2python_version = dist.version
+					break
+		from s2python.version import S2_VERSION
+		logger.info("Running on s2-python {} (S2 protocol {}) ({})".format(
+			s2python_version or "unknown, no package metadata at this location", S2_VERSION, s2python_location))
+	except Exception as e:
+		logger.warning("Could not determine s2-python version: {}".format(e))
+
+	try:
+		logger.info("Running on dbus lib {}".format(
+			BusType.__module__.split('.')[0]))
+	except Exception as e:
+		logger.warning("Could not determine dbus lib: {}".format(e))
 
 	bus_type = {
 		"system": BusType.SYSTEM,

@@ -14,7 +14,7 @@ REPO = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=Tr
 VENV = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")),
                     "dynamicess-pre-pr", "venv")
 # s2-python is pinned to what Venus OS ships (recipe python3-s2).
-DEPS = ["s2-python==0.8.0", "dbus-fast", "pyflakes"]
+DEPS = ["s2-python==0.12.0", "dbus-fast", "pyflakes"]
 
 failed = False
 

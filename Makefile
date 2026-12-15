@@ -15,8 +15,7 @@ AIOVELIB =								\
 	service.py							\
 	client.py							\
 	localsettings.py					\
-	vreglink.py							\
-	s2.py
+	vreglink.py
 
 all:
 

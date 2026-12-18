@@ -11,7 +11,6 @@ BATTERY_SERVICE = "com.victronenergy.battery"
 NUM_SCHEDULES = 48
 CONTROL_LOOP_INTERVAL = 5
 ERROR_TIMEOUT = 60
-MAX_FEEDIN_VALUE = 96000
 TRANSITION_STATE_THRESHOLD = 90.0 #percent
 S2_IFACE = "com.victronenergy.S2"
 S2_CLIENT_ID = "dynamic_ess"

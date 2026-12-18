@@ -24,7 +24,7 @@ sys.path.insert(0, _REPO_ROOT)
 sys.path.insert(0, os.path.join(_REPO_ROOT, "ext", "aiovelib"))
 
 import helper  # noqa: E402,F401  (must be imported before globals -- circular import)
-from constants import SYSTEM_SERVICE, SETTINGS_SERVICE, HUB4_SERVICE, MAX_FEEDIN_VALUE  # noqa: E402
+from constants import SYSTEM_SERVICE, SETTINGS_SERVICE, HUB4_SERVICE  # noqa: E402
 from globals import (  # noqa: E402
 	Flags, Restrictions,
 	C_BATTERY_CHARGE_LIMIT, C_BATTERY_DISCHARGE_LIMIT, C_GRID_EXPORT_LIMIT, C_GRID_IMPORT_LIMIT,
@@ -65,7 +65,7 @@ class Case:
 	consumption_split: bool = False   # spread consumption over L1..L3
 
 	# --- expectations
-	expected_setpoint: Any = NOT_SET              # RS: /Ess/AcPowerSetpoint, VE.Bus: /Overrides/Setpoint
+	expected_setpoint: Any = NOT_SET              # RS: /Ess/AcPowerSetpoint, VE.Bus: Setpoint, or -DischargeSetpoint on export
 	expected_rate: Any = NOT_SET                  # value returned by the method
 	expected_max_charge_power: Any = NOT_SET      # VE.Bus: /Overrides/MaxChargePower
 	expected_max_discharge_power: Any = NOT_SET   # VE.Bus: /Overrides/MaxDischargePower
@@ -821,11 +821,8 @@ def hub4(path):
 
 
 class VebusTestBase(_DeviceTestBase):
-	def setUp(self):
-		super().setUp()
-		# Default: no DESS export limit configured, no local limit -> unlimited feed-in.
-		C_GRID_EXPORT_LIMIT.current_value = None
-		C_BATTERY_CHARGE_LIMIT.current_value = None
+	# The base setUp configures all limits generously (50 kW), so the export limit only bites where a test sets it.
+	EXPORT_LIMIT = 50000
 
 	def make(self, dcpv=0, acpv=0, consumption=0, eff=EFF, local_feedin_limit=-1,
 		     charge_power_capability=None, **kw):
@@ -838,6 +835,17 @@ class VebusTestBase(_DeviceTestBase):
 	def w(self, path):
 		return self.monitor.writes[hub4(path)]
 
+	def grid_setpoint(self):
+		"""Signed grid setpoint (positive = import) from /Overrides/Setpoint and /Overrides/DischargeSetpoint.
+		hub4 only takes positive values, so at most one of them may be set."""
+		setpoint = self.w('/Overrides/Setpoint')
+		discharge = self.w('/Overrides/DischargeSetpoint')
+		if discharge is None:
+			return setpoint
+		self.assertIsNone(setpoint, "Setpoint and DischargeSetpoint are both set")
+		self.assertGreaterEqual(discharge, 0)
+		return -discharge
+
 	def assertFeedin(self, allow_feedin):
 		self.assertEqual(self.w('/Overrides/FeedInExcess'), {None: 0, True: 2, False: 1}[allow_feedin])
 
@@ -845,39 +853,39 @@ class VebusTestBase(_DeviceTestBase):
 class VebusMaxFeedinTest(VebusTestBase):
 	CASES = [
 		FeedinLimitCase(
-			name="no limits",
+			name="no local limit",
 			local_limit=-1,
-			dess_limit=None,
-			expected=-MAX_FEEDIN_VALUE
+			dess_limit=50.0,
+			expected=50000
 		),
 		FeedinLimitCase(
 			name="local only",
 			local_limit=3000,
-			dess_limit=None,
-			expected=-3000
+			dess_limit=50.0,
+			expected=3000
 		),
 		FeedinLimitCase(
 			name="dess only",
 			local_limit=-1,
 			dess_limit=2.0,
-			expected=-2000
+			expected=2000
 		),
 		FeedinLimitCase(
 			name="both, dess lower",
 			local_limit=3000,
 			dess_limit=2.0,
-			expected=-2000
+			expected=2000
 		),
 		FeedinLimitCase(
 			name="both, local lower",
 			local_limit=1500,
 			dess_limit=2.0,
-			expected=-1500
+			expected=1500
 		),
 		FeedinLimitCase(
 			name="local zero",
 			local_limit=0,
-			dess_limit=None,
+			dess_limit=50.0,
 			expected=0
 		),
 	]
@@ -887,50 +895,76 @@ class VebusMaxFeedinTest(VebusTestBase):
 			with self.subTest(case.name):
 				C_GRID_EXPORT_LIMIT.current_value = case.dess_limit
 				dev = self.make(local_feedin_limit=case.local_limit)
-				self.assertEqual(dev.maxfeedinpower, case.expected)
+				self.assertEqual(dev.effective_grid_export_limit, case.expected)
 
 
 class VebusChargeTest(VebusTestBase):
-	# Normal (forced) charge path.
+	# Controlled charge path: ESS setpoint control, ForceCharge off, no charge power limit.
+	# Grid setpoint = what the battery needs beyond dcpv through the charger (/ eff), or the dcpv surplus
+	# through the inverter (* eff), plus consumption, minus acpv. Same calculation as the Multi RS.
 	CHARGE_CASES = [
 		Case(
 			name="grid only",
 			rate=3000,
-			expected_max_charge_power=3000 / EFF
+			expected_setpoint=3000 / EFF
 		),
 		Case(
 			name="grid only, consumption",
 			consumption=2000,
 			rate=3000,
-			expected_max_charge_power=3000 / EFF
+			expected_setpoint=3000 / EFF + 2000
 		),
 		Case(
 			name="dcpv partial",
 			dcpv=1000,
 			consumption=500,
 			rate=3000,
-			expected_max_charge_power=3000 / EFF - 1000 * 0.98
+			expected_setpoint=(3000 - 1000) / EFF + 500
 		),
 		Case(
 			name="dcpv == rate",
 			dcpv=3000,
 			consumption=500,
 			rate=3000,
-			expected_max_charge_power=3000 / EFF - 3000 * 0.98
+			expected_setpoint=500
 		),
 		Case(
 			name="dcpv just above rate",
 			dcpv=3050,
 			consumption=500,
 			rate=3000,
-			expected_max_charge_power=3000 / EFF - 3050 * 0.98
+			expected_setpoint=(3000 - 3050) * EFF + 500
 		),
 		Case(
-			name="acpv ignored",
+			name="acpv covers part of consumption",
 			acpv=2000,
 			consumption=500,
 			rate=3000,
-			expected_max_charge_power=3000 / EFF
+			expected_setpoint=3000 / EFF + 500 - 2000
+		),
+		Case(
+			name="acpv and consumption split over phases",
+			acpv=1200,
+			consumption=900,
+			rate=3000,
+			acpv_split=True,
+			consumption_split=True,
+			expected_setpoint=3000 / EFF + 900 - 1200
+		),
+		Case(
+			name="acpv above need, surplus exported",
+			acpv=5000,
+			consumption=500,
+			rate=3000,
+			expected_setpoint=3000 / EFF + 500 - 5000
+		),
+		Case(
+			name="acpv above need, no feedin, floor at 0",
+			acpv=5000,
+			consumption=500,
+			rate=3000,
+			allow_feedin=False,
+			expected_setpoint=0
 		),
 		Case(
 			name="mixed, no feedin",
@@ -939,7 +973,7 @@ class VebusChargeTest(VebusTestBase):
 			consumption=500,
 			rate=3000,
 			allow_feedin=False,
-			expected_max_charge_power=3000 / EFF - 1000 * 0.98
+			expected_setpoint=(3000 - 1000) / EFF + 500 - 2000
 		),
 		Case(
 			name="feedin None",
@@ -947,15 +981,15 @@ class VebusChargeTest(VebusTestBase):
 			consumption=500,
 			rate=3000,
 			allow_feedin=None,
-			expected_max_charge_power=3000 / EFF - 1000 * 0.98
+			expected_setpoint=(3000 - 1000) / EFF + 500
 		),
 		Case(
-			name="floor at 50W",
+			name="small setrate, no 50W floor",
 			dcpv=510,
 			rate=500,
-			expected_max_charge_power=50
+			expected_setpoint=(500 - 510) * EFF
 		),
-		# restrictions don't influence the VE.Bus charge path
+		# grid2bat caps the rate to what solar can deliver (acpv through the charger)
 		Case(
 			name="grid2bat",
 			dcpv=1000,
@@ -963,7 +997,7 @@ class VebusChargeTest(VebusTestBase):
 			consumption=300,
 			rate=3000,
 			restrictions=Restrictions.GRID2BAT,
-			expected_max_charge_power=3000 / EFF - 1000 * 0.98
+			expected_setpoint=(500 * EFF) / EFF + 300 - 500
 		),
 		Case(
 			name="bat2grid",
@@ -972,7 +1006,7 @@ class VebusChargeTest(VebusTestBase):
 			consumption=300,
 			rate=3000,
 			restrictions=Restrictions.BAT2GRID,
-			expected_max_charge_power=3000 / EFF - 1000 * 0.98
+			expected_setpoint=(3000 - 1000) / EFF + 300 - 500
 		),
 		Case(
 			name="both restrictions",
@@ -981,7 +1015,7 @@ class VebusChargeTest(VebusTestBase):
 			consumption=300,
 			rate=3000,
 			restrictions=Restrictions.GRID2BAT | Restrictions.BAT2GRID,
-			expected_max_charge_power=3000 / EFF - 1000 * 0.98
+			expected_setpoint=(500 * EFF) / EFF + 300 - 500
 		),
 	]
 
@@ -991,37 +1025,34 @@ class VebusChargeTest(VebusTestBase):
 				dev = self.make_for(case)
 				dev.charge(case.flags, case.restrictions, case.rate, case.allow_feedin)
 				self.assertFeedin(case.allow_feedin)
-				self.assertIsNone(self.w('/Overrides/Setpoint'))
-				self.assertEqual(self.w('/Overrides/ForceCharge'), 1)
+				self.assertEqual(self.w('/Overrides/ForceCharge'), 0)
+				self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
 				self.assertEqual(self.w('/Overrides/MaxDischargePower'), -1.0)
-				self.assertExpected(self.w('/Overrides/MaxChargePower'), case.expected_max_charge_power, "MaxChargePower")
+				self.assertExpected(self.grid_setpoint(), case.expected_setpoint, "grid setpoint")
 
-	# Requested rate < 98% of DC-PV: enter discharge so the multi exports the excess DC-PV.
-	# discharge() gets -rate, so MaxDischargePower = (dcpv - rate) * eff.
-	REDIRECT_CASES = [
+	# Requested rate below DC-PV: charge stays on setpoint control, the DC-PV surplus beyond the rate
+	# is exported through the inverter: (dcpv - rate) * eff, minus what consumption takes.
+	SURPLUS_CASES = [
 		Case(
 			name="feedin",
 			dcpv=4000,
 			consumption=500,
 			rate=3000,
-			expected_max_discharge_power=1000 * EFF,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-1000 * EFF + 500
 		),
 		Case(
 			name="zero rate",
 			dcpv=2000,
 			consumption=500,
 			rate=0,
-			expected_max_discharge_power=2000 * EFF,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-2000 * EFF + 500
 		),
 		Case(
 			name="small dcpv surplus",
 			dcpv=3100,
 			consumption=500,
 			rate=3030,
-			expected_max_discharge_power=70 * EFF,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-70 * EFF + 500
 		),
 		Case(
 			name="bat2grid, cons small",
@@ -1029,33 +1060,31 @@ class VebusChargeTest(VebusTestBase):
 			consumption=100,
 			rate=1000,
 			restrictions=Restrictions.BAT2GRID,
-			expected_max_discharge_power=3000 * EFF,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-3000 * EFF + 100
 		),
 		Case(
-			name="no feedin -> plain ESS",
+			name="no feedin -> floor at 0",
 			dcpv=4000,
 			consumption=500,
 			rate=3000,
 			allow_feedin=False,
-			expected_max_discharge_power=-1,
-			expected_setpoint=None
+			expected_setpoint=0
 		),
 	]
 
-	def test_rate_below_dcpv_redirects_to_discharge(self):
-		for case in self.REDIRECT_CASES:
+	def test_rate_below_dcpv_exports_surplus(self):
+		for case in self.SURPLUS_CASES:
 			with self.subTest(case.name):
 				dev = self.make_for(case)
 				dev.charge(case.flags, case.restrictions, case.rate, case.allow_feedin)
 				self.assertFeedin(case.allow_feedin)
 				self.assertEqual(self.w('/Overrides/ForceCharge'), 0)
 				self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
-				self.assertExpected(self.w('/Overrides/MaxDischargePower'), case.expected_max_discharge_power, "MaxDischargePower")
-				self.assertExpected(self.w('/Overrides/Setpoint'), case.expected_setpoint, "Setpoint")
+				self.assertEqual(self.w('/Overrides/MaxDischargePower'), -1.0)
+				self.assertExpected(self.grid_setpoint(), case.expected_setpoint, "grid setpoint")
 
 	def test_fastcharge_without_limits_is_unrestricted(self):
-		# Even with rate < dcpv, fast charge must not be redirected to discharge.
+		# Even with rate < dcpv, fast charge must use ForceCharge.
 		for case in [
 			Case(
 				name="grid only",
@@ -1078,79 +1107,83 @@ class VebusChargeTest(VebusTestBase):
 			with self.subTest(case.name):
 				dev = self.make_for(case)
 				dev.charge(case.flags, case.restrictions, case.rate, case.allow_feedin)
-				self.assertEqual(self.w('/Overrides/ForceCharge'), 1)
-				self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
+				self.assertFastCharge()
+
+	def assertFastCharge(self):
+		self.assertEqual(self.w('/Overrides/ForceCharge'), 1)
+		self.assertIsNone(self.w('/Overrides/Setpoint'))
+		self.assertIsNone(self.w('/Overrides/DischargeSetpoint'))
+		self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
 
 	def test_fastcharge_cleared_when_capability_within_limit(self):
 		C_BATTERY_CHARGE_LIMIT.current_value = 5.0
 		dev = self.make(dcpv=1000, charge_power_capability=4000)
 		dev.charge(Flags.FASTCHARGE, Restrictions.NONE, 3000, True)
-		self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
+		self.assertFastCharge()
 
 	def test_fastcharge_limited_when_capability_exceeds_limit(self):
 		C_BATTERY_CHARGE_LIMIT.current_value = 5.0
-		dev = self.make(dcpv=1000, charge_power_capability=8000)
+		dev = self.make(dcpv=1000, consumption=400, charge_power_capability=8000)
 		dev.charge(Flags.FASTCHARGE, Restrictions.NONE, 3000, True)
-		# Current behaviour: rate = limit / eff, then setrate = rate / eff - dcpv * 0.98.
-		rate = 5000 / EFF
-		self.assertAlmostEqual(self.w('/Overrides/MaxChargePower'), rate / EFF - 1000 * 0.98, places=3)
+		# Falls back to setpoint control at the limit: the AC limit's dc equivalent is limit * eff.
+		rate = 5000 * EFF
+		self.assertEqual(self.w('/Overrides/ForceCharge'), 0)
+		self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
+		self.assertAlmostEqual(self.grid_setpoint(), (rate - 1000) / EFF + 400, places=3)
 
 	def test_fastcharge_with_unknown_capability_is_unrestricted(self):
 		C_BATTERY_CHARGE_LIMIT.current_value = 5.0
 		dev = self.make(dcpv=1000, charge_power_capability=None)
 		dev.charge(Flags.FASTCHARGE, Restrictions.NONE, 3000, True)
-		self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
+		self.assertFastCharge()
 
 
 class VebusDischargeTest(VebusTestBase):
+	# Discharge uses the same setpoint calculation as charge, with a negative rate:
+	# grid setpoint = -(rate + dcpv) * eff + consumption - acpv.
+	# (rate + dcpv) * eff is what the inverter delivers, the former MaxDischargePower.
 	B2G = Restrictions.BAT2GRID
 	CASES = [
 		Case(
 			name="battery only",
 			rate=2000,
-			expected_max_discharge_power=2000 * EFF
+			expected_setpoint=-2000 * EFF
 		),
 		Case(
 			name="with dcpv",
 			dcpv=1000,
 			consumption=500,
 			rate=2000,
-			expected_max_discharge_power=3000 * EFF
+			expected_setpoint=-3000 * EFF + 500
 		),
 		Case(
-			name="acpv does not matter",
+			name="acpv adds to export",
 			acpv=3000,
 			consumption=500,
 			rate=2000,
-			expected_max_discharge_power=2000 * EFF
+			expected_setpoint=-2000 * EFF + 500 - 3000
 		),
 		Case(
 			name="zero rate, dcpv only",
 			dcpv=1500,
 			consumption=500,
 			rate=0,
-			expected_max_discharge_power=1500 * EFF
+			expected_setpoint=-1500 * EFF + 500
 		),
 		Case(
-			name="rate None, dcpv only",
-			dcpv=1500,
-			consumption=500,
-			rate=None,
-			expected_max_discharge_power=1500 * EFF
-		),
-		Case(
-			name="nothing -> 1W",
+			name="nothing -> consumption from grid",
 			consumption=500,
 			rate=0,
-			expected_max_discharge_power=1.0
+			expected_setpoint=500
 		),
+		# bat2grid: the battery only covers consumption, dcpv is still exported.
 		Case(
 			name="bat2grid limits to load",
 			dcpv=1000,
 			consumption=500,
 			rate=2000,
 			restrictions=B2G,
-			expected_max_discharge_power=1500 * EFF + 1.0
+			expected_setpoint=-1000 * EFF
 		),
 		Case(
 			name="bat2grid, big load",
@@ -1158,21 +1191,21 @@ class VebusDischargeTest(VebusTestBase):
 			consumption=5000,
 			rate=2000,
 			restrictions=B2G,
-			expected_max_discharge_power=3000 * EFF
+			expected_setpoint=-3000 * EFF + 5000
 		),
 		Case(
-			name="bat2grid, acpv ignored",
+			name="bat2grid, acpv still exported",
 			acpv=2000,
 			consumption=300,
 			rate=2000,
 			restrictions=B2G,
-			expected_max_discharge_power=300 * EFF + 1.0
+			expected_setpoint=-2000
 		),
 		Case(
 			name="bat2grid, no load",
 			rate=2000,
 			restrictions=B2G,
-			expected_max_discharge_power=1.0
+			expected_setpoint=0
 		),
 		Case(
 			name="bat2grid + grid2bat",
@@ -1180,7 +1213,7 @@ class VebusDischargeTest(VebusTestBase):
 			consumption=500,
 			rate=2000,
 			restrictions=B2G | Restrictions.GRID2BAT,
-			expected_max_discharge_power=1500 * EFF + 1.0
+			expected_setpoint=-1000 * EFF
 		),
 		Case(
 			name="grid2bat only",
@@ -1188,7 +1221,7 @@ class VebusDischargeTest(VebusTestBase):
 			consumption=500,
 			rate=2000,
 			restrictions=Restrictions.GRID2BAT,
-			expected_max_discharge_power=3000 * EFF
+			expected_setpoint=-3000 * EFF + 500
 		),
 	]
 
@@ -1200,22 +1233,29 @@ class VebusDischargeTest(VebusTestBase):
 				self.assertFeedin(case.allow_feedin)
 				self.assertEqual(self.w('/Overrides/ForceCharge'), 0)
 				self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
-				self.assertEqual(self.w('/Overrides/Setpoint'), -MAX_FEEDIN_VALUE)
-				self.assertExpected(self.w('/Overrides/MaxDischargePower'), case.expected_max_discharge_power, "MaxDischargePower")
+				self.assertEqual(self.w('/Overrides/MaxDischargePower'), -1.0)
+				self.assertExpected(self.grid_setpoint(), case.expected_setpoint, "grid setpoint")
 
 	def test_setpoint_follows_feedin_limit(self):
 		C_GRID_EXPORT_LIMIT.current_value = 4.0
 		dev = self.make(dcpv=1000, consumption=500, local_feedin_limit=6000)
-		dev.discharge(Flags.NONE, Restrictions.NONE, 2000, True)
-		self.assertEqual(self.w('/Overrides/Setpoint'), -4000)
+		dev.discharge(Flags.NONE, Restrictions.NONE, 6000, True)
+		self.assertEqual(self.grid_setpoint(), -4000)
 
-	def test_fastcharge_flag_unlimited_discharge(self):
-		dev = self.make(dcpv=1000, consumption=500)
-		dev.discharge(Flags.FASTCHARGE, Restrictions.BAT2GRID, 2000, True)
-		self.assertEqual(self.w('/Overrides/MaxDischargePower'), -1)
-		self.assertEqual(self.w('/Overrides/Setpoint'), -MAX_FEEDIN_VALUE)
+	def test_fastcharge_flag_discharges_at_limit(self):
+		C_BATTERY_DISCHARGE_LIMIT.current_value = 2.0
+		for name, restrictions, expected in [
+			# the AC limit's dc equivalent is limit / eff, so the inverter delivers the limit itself.
+			("unrestricted", Restrictions.NONE, -2000 - 1000 * EFF + 500),
+			("bat2grid", Restrictions.BAT2GRID, -1000 * EFF),
+		]:
+			with self.subTest(name):
+				dev = self.make(dcpv=1000, consumption=500)
+				dev.discharge(Flags.FASTCHARGE, restrictions, 100, True)
+				self.assertEqual(self.w('/Overrides/MaxDischargePower'), -1.0)
+				self.assertAlmostEqual(self.grid_setpoint(), expected, places=3)
 
-	def test_no_feedin_falls_back_to_plain_ess(self):
+	def test_no_feedin_floors_setpoint_at_zero(self):
 		for case in [
 			Case(
 				name="feedin False",
@@ -1236,7 +1276,8 @@ class VebusDischargeTest(VebusTestBase):
 				dev = self.make_for(case)
 				dev.discharge(case.flags, case.restrictions, case.rate, case.allow_feedin)
 				self.assertFeedin(case.allow_feedin)
-				self.assertIsNone(self.w('/Overrides/Setpoint'))
+				self.assertEqual(self.w('/Overrides/Setpoint'), 0)
+				self.assertIsNone(self.w('/Overrides/DischargeSetpoint'))
 				self.assertEqual(self.w('/Overrides/MaxDischargePower'), -1)
 				self.assertEqual(self.w('/Overrides/ForceCharge'), 0)
 
@@ -1247,21 +1288,21 @@ class VebusIdleTest(VebusTestBase):
 			name="no pv, feedin",
 			consumption=500,
 			expected_max_discharge_power=1.0,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-VebusTestBase.EXPORT_LIMIT
 		),
 		Case(
 			name="dcpv, feedin",
 			dcpv=2000,
 			consumption=500,
 			expected_max_discharge_power=2000,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-VebusTestBase.EXPORT_LIMIT
 		),
 		Case(
 			name="acpv only, feedin",
 			acpv=3000,
 			consumption=500,
 			expected_max_discharge_power=1.0,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-VebusTestBase.EXPORT_LIMIT
 		),
 		Case(
 			name="mixed, feedin",
@@ -1269,13 +1310,13 @@ class VebusIdleTest(VebusTestBase):
 			acpv=3000,
 			consumption=4000,
 			expected_max_discharge_power=1200,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-VebusTestBase.EXPORT_LIMIT
 		),
 		Case(
 			name="fractional dcpv",
 			dcpv=0.4,
 			expected_max_discharge_power=1.0,
-			expected_setpoint=-MAX_FEEDIN_VALUE
+			expected_setpoint=-VebusTestBase.EXPORT_LIMIT
 		),
 		Case(
 			name="no pv, no feedin",
@@ -1320,12 +1361,12 @@ class VebusIdleTest(VebusTestBase):
 				self.assertEqual(self.w('/Overrides/ForceCharge'), 0)
 				self.assertEqual(self.w('/Overrides/MaxChargePower'), -1.0)
 				self.assertExpected(self.w('/Overrides/MaxDischargePower'), case.expected_max_discharge_power, "MaxDischargePower")
-				self.assertExpected(self.w('/Overrides/Setpoint'), case.expected_setpoint, "Setpoint")
+				self.assertExpected(self.grid_setpoint(), case.expected_setpoint, "grid setpoint")
 
 	def test_setpoint_follows_feedin_limit(self):
 		dev = self.make(dcpv=2000, local_feedin_limit=2500)
 		dev.idle(True)
-		self.assertEqual(self.w('/Overrides/Setpoint'), -2500)
+		self.assertEqual(self.grid_setpoint(), -2500)
 
 
 class VebusSelfConsumeTest(VebusTestBase):
@@ -1393,6 +1434,7 @@ class VebusSelfConsumeTest(VebusTestBase):
 					self.assertIsNone(dev.self_consume(case.restrictions, feedin))
 					self.assertFeedin(feedin)
 					self.assertIsNone(self.w('/Overrides/Setpoint'))
+					self.assertIsNone(self.w('/Overrides/DischargeSetpoint'))
 					self.assertEqual(self.w('/Overrides/ForceCharge'), 0)
 					self.assertEqual(self.w('/Overrides/MaxDischargePower'), -1.0)
 					self.assertExpected(self.w('/Overrides/MaxChargePower'), case.expected_max_charge_power, "MaxChargePower")

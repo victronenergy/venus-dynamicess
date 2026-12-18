@@ -78,6 +78,7 @@ class Hub4Service(ObservableService):
 		'/Overrides/MaxDischargePower',
 		'/Overrides/MaxChargePower',
 		'/Overrides/Setpoint',
+		'/Overrides/DischargeSetpoint',
 		'/Overrides/FeedInExcess'
 	]
 

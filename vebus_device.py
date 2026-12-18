@@ -1,7 +1,7 @@
 
 from ess_device import EssDevice
-from constants import SETTINGS_SERVICE, SYSTEM_SERVICE, HUB4_SERVICE, MAX_FEEDIN_VALUE
-from globals import C_BATTERY_CHARGE_LIMIT, C_GRID_EXPORT_LIMIT, ErrorCode, Restrictions, Flags
+from constants import SETTINGS_SERVICE, SYSTEM_SERVICE, HUB4_SERVICE
+from globals import C_BATTERY_CHARGE_LIMIT, C_BATTERY_DISCHARGE_LIMIT, ErrorCode, Restrictions, Flags
 
 class VebusDevice(EssDevice):
 	@property
@@ -17,42 +17,19 @@ class VebusDevice(EssDevice):
 		return self._aiomonitor.get_value(SETTINGS_SERVICE, '/Settings/CGwacs/Hub4Mode')
 
 	@property
-	def maxfeedinpower(self):
-		local_feedin_limit = self._aiomonitor.get_value(SETTINGS_SERVICE,
-                '/Settings/CGwacs/MaxFeedInPower')
+	def effective_grid_export_limit(self) -> float:
+		local_feedin_limit = self._aiomonitor.get_value(SETTINGS_SERVICE, '/Settings/CGwacs/MaxFeedInPower')
 
-		if local_feedin_limit is None:
-			local_feedin_limit = -1
+		# -1 (or unknown) means no local limit configured.
+		if local_feedin_limit is None or local_feedin_limit < 0:
+			return super().effective_grid_export_limit
 
-		dess_feedin_limit = C_GRID_EXPORT_LIMIT.current_value * 1000.0 if C_GRID_EXPORT_LIMIT.current_value is not None else -1
-
-		if local_feedin_limit > -1 and dess_feedin_limit == -1:
-			return local_feedin_limit * -1
-
-		if dess_feedin_limit > -1 and local_feedin_limit == -1:
-			return dess_feedin_limit * -1
-
-		#if both limits are present, the more restricive one takes precedence.
-		if dess_feedin_limit > -1 and local_feedin_limit > -1:
-			return min(dess_feedin_limit, local_feedin_limit) * -1
-
-		#No limit present
-		return -MAX_FEEDIN_VALUE
+		return min(local_feedin_limit, super().effective_grid_export_limit)
 
 	@property
 	def minsoc(self):
 		# The BatteryLife delegate puts the active soc limit here.
 		return self._aiomonitor.get_value(SYSTEM_SERVICE, '/Control/ActiveSocLimit')
-
-	def _set_feedin(self, allow_feedin):
-		""" None = follow system setup
-			True = allow
-			False = restrict """
-
-		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/FeedInExcess', 0 if allow_feedin is None else 2 if allow_feedin else 1)
-
-	def _set_charge_power(self, v):
-		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxChargePower', -1.0 if v is None else max(v, 50))
 
 	def check_conditions(self) -> ErrorCode:
 		# Can't do anything unless we have a minsoc, and the ESS assistant
@@ -73,86 +50,64 @@ class VebusDevice(EssDevice):
 		return ErrorCode.NO_ERROR
 
 	def charge(self, flags, restrictions:Restrictions, rate, allow_feedin):
-		self._set_feedin(allow_feedin)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/FeedInExcess', 0 if allow_feedin is None else 2 if allow_feedin else 1) # None: follow system setup
+		batteryimport = Restrictions.GRID2BAT not in restrictions
+		eff = self._dynamic_ess.oneway_efficiency
 
-		#if the desired rate is lower than dcpv, this would come down to NOT charging from AC,
-		#but 100% of dcpv. To really achieve an overall charge-rate of what's requested, we need
-		#to enter discharge mode instead. Discharge needs to be called with the desired discharge rate (positive)
-		#minus once more dcpv, as the discharge-method will internally add dcpv again.
-		# that'll be self.pvpower - rate - self.pvpower, hence comes down to rate * -1
-		# or in other words: we leave the portion of rate * -1 from dcpv available for the battery.
-		fast_charge_requested = Flags.FASTCHARGE in flags
-
-		#don't forward fastcharge. That means "max power", so no forced discharge.
-		if rate < self.pvpower * 0.98 and not fast_charge_requested:
-			self.discharge(flags, restrictions, rate * -1, allow_feedin)
-			return
-
-		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', None)
-		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/ForceCharge', 1)
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower', -1.0)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxChargePower', -1)
 
-		# Fast charge, or controlled charge?
-		fast_charge_clearance = True #Defaults to true, if we have no limit or can't determine technical limits, we just go for it (legacy behaviour).
-
-		if fast_charge_requested and C_BATTERY_CHARGE_LIMIT.current_value is not None and self._dynamic_ess.get_charge_power_capability() is not None:
-			# limits and technical capabilities are known. So, only apply fast charge, if limit would be implicit obeyed.
-			fast_charge_clearance = self._dynamic_ess.get_charge_power_capability() <= C_BATTERY_CHARGE_LIMIT.current_value / self._dynamic_ess.oneway_efficiency * 1000
-
-		if rate is None or (fast_charge_requested and fast_charge_clearance):
-			self._set_charge_power(None)
+		if Flags.FASTCHARGE in flags and self._can_fast_charge(restrictions):
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', None)
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/DischargeSetpoint', None)
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/ForceCharge', 1)
 		else:
-			# if fast charge is requested, but not yet cleared, use the configured battery charge limit as charge rate.
-			# this way the limit is obeyed, but the desired "maximum charge" is achieved.
-			if (fast_charge_requested and not fast_charge_clearance and C_BATTERY_CHARGE_LIMIT.current_value is not None):
-				rate = C_BATTERY_CHARGE_LIMIT.current_value / self._dynamic_ess.oneway_efficiency * 1000
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/ForceCharge', 0)
 
-			# Upon first call of charge(), the input charge-rate eventually has some DC-AC losses considered.
-			# (Originating from ac consumers currently beeing driven with dcsolar, reducing anticipated solar overhead)
-			# As soon, as we start charging, there can't be a flow from dc to ac, so these losses will vanish
-			# and the updated chargerate will be a little bit higher, if nothing else changes. This is fine and neglectable.
-			# this only happens in certain charge-situations, scheduled charging from grid only changes the chargerate on soc change.
-			# rate will already be adjusted for obeying batteryimport limitation, so these check can be omited.
-			setrate = rate / self._dynamic_ess.oneway_efficiency - self.pvpower * 0.98
-			self._set_charge_power(max(0.0, setrate))
+			# if fast charge is requested, but not possible, use the configured battery charge limit as charge rate.
+			# this way the limit is obeyed, but the desired "maximum charge" is achieved.
+			# The limit is on the AC side, so the matching dc rate is limit * eff, the same cap the scheduler applies.
+			if Flags.FASTCHARGE in flags:
+				rate = C_BATTERY_CHARGE_LIMIT.current_value * 1000.0 * eff
+
+			# With a grid2bat restriction, only solar may charge the battery. Consumption may still be drawn from grid.
+			# acpv has to pass the charger, so it counts with efficiency.
+			if not batteryimport:
+				rate = min(rate, self.pvpower + self.acpv * eff)
+
+			# hub4 only takes positive values: grid import goes to Setpoint, grid export to DischargeSetpoint.
+			setpoint = self._calculate_ac_setpoint(rate, allow_feedin)
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', setpoint if setpoint >= 0 else None)
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/DischargeSetpoint', -setpoint if setpoint < 0 else None)
 
 	def discharge(self, flags, restrictions:Restrictions, rate, allow_feedin):
+		rate = rate * -1 # comes in positive, the setpoint calculation expects discharging as negative rate.
 		batteryexport = not (Restrictions.BAT2GRID in restrictions)
+		eff = self._dynamic_ess.oneway_efficiency
 
-		self._set_feedin(allow_feedin)
-		self._set_charge_power(None)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/FeedInExcess', 0 if allow_feedin is None else 2 if allow_feedin else 1) # None: follow system setup
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxChargePower', -1.0)
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/ForceCharge', 0)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower', -1.0)
 
-		if allow_feedin:
-			# Calculate how fast to sell. If exporting the battery to the grid
-			# is allowed, then export rate plus whatever DC-coupled PV is
-			# making. If exporting the battery is not allowed, then limit that
-			# to DC-coupled PV plus local consumption.
-			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', self.maxfeedinpower)
+		# Fast discharge uses the configured battery discharge limit. It is on the AC side,
+		# so the matching dc rate is limit / eff, the same cap the scheduler applies.
+		if Flags.FASTCHARGE in flags:
+			rate = C_BATTERY_DISCHARGE_LIMIT.current_value * -1000.0 / eff
 
-			if Flags.FASTCHARGE in flags:
-				self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower', -1)
-				return None
-			else:
-				srate = max(1.0, ((rate or 0) + self.pvpower) * self._dynamic_ess.oneway_efficiency) # 1.0 to allow selling overvoltage
+		# With a bat2grid restriction, the battery may only cover consumption. Solar may still be exported.
+		if not batteryexport:
+			rate = max(rate, -self.consumption / eff)
 
-				if (batteryexport):
-					#discharging the battery by rate requires to discharge all available dcpv as well.
-					self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower', srate)
-				else:
-					# this may lead to feedin anyway, but it then is "feedin of solar", while battery is only backing loads.
-					self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower',
-						(min (srate, (self.pvpower + self.consumption) * self._dynamic_ess.oneway_efficiency + 1.0))) # +1.0 to allow selling overvoltage
-
-		else:
-			# this should never be reached, as discharge won't be entered with restrictions - leaving it here for double safety.
-			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', None) # Normal ESS, no feedin
-			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower', -1)
+		# hub4 only takes positive values: grid import goes to Setpoint, grid export to DischargeSetpoint.
+		setpoint = self._calculate_ac_setpoint(rate, allow_feedin)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', setpoint if setpoint >= 0 else None)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/DischargeSetpoint', -setpoint if setpoint < 0 else None)
 
 
 	def idle(self, allow_feedin):
-		self._set_feedin(allow_feedin)
-		self._set_charge_power(None)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/FeedInExcess', 0 if allow_feedin is None else 2 if allow_feedin else 1) # None: follow system setup
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxChargePower', -1.0)
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/ForceCharge', 0)
 
 		if allow_feedin:
@@ -160,9 +115,12 @@ class VebusDevice(EssDevice):
 			# from the DC bus than what DC-coupled PV provides.
 			mdp = max(1.0, self.pvpower) # 1.0 to allow selling overvoltage
 			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower', mdp)
-			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', self.maxfeedinpower)
+			# Export as much as allowed, the DC bus limit above keeps the battery out of it.
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', None)
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/DischargeSetpoint', self.effective_grid_export_limit)
 		else:
 			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', 0) # Normal ESS
+			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/DischargeSetpoint', None)
 			self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower', max(1.0, self.pvpower))
 
 		return None
@@ -170,15 +128,16 @@ class VebusDevice(EssDevice):
 	def self_consume(self, restrictions:Restrictions, allow_feedin):
 		batteryimport = not (Restrictions.GRID2BAT in restrictions)
 
-		self._set_feedin(allow_feedin)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/FeedInExcess', 0 if allow_feedin is None else 2 if allow_feedin else 1) # None: follow system setup
 
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', None) # Normal ESS
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/DischargeSetpoint', None)
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/ForceCharge', 0)
 
 		# If importing into battery is allowed, then no restriction, let the
 		# setpoint determine that. If disallowed, then only AC-coupled PV may
 		# be imported into battery.
-		self._set_charge_power(None if batteryimport else self.acpv)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxChargePower', -1.0 if batteryimport else max(self.acpv, 50))
 
 		# Don't limit the MaxDischargePower. If a User opts to select a negative setpoint
 		# Same behaviour as regular ESS should apply, despite a bat2grid limitation. (possible)
@@ -186,8 +145,8 @@ class VebusDevice(EssDevice):
 
 	def deactivate(self):
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/Setpoint', None)
+		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/DischargeSetpoint', None)
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/ForceCharge', 0)
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxDischargePower', -1.0)
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/MaxChargePower', -1.0)
 		self._aiomonitor.set_value_async(HUB4_SERVICE, '/Overrides/FeedInExcess', 0)
-		self._set_charge_power(None)

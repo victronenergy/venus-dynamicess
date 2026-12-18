@@ -1,6 +1,6 @@
 import math
 from ess_device import EssDevice
-from globals import C_BATTERY_CHARGE_LIMIT, C_BATTERY_DISCHARGE_LIMIT, C_GRID_EXPORT_LIMIT, C_GRID_IMPORT_LIMIT, ErrorCode, Restrictions, Flags
+from globals import C_BATTERY_CHARGE_LIMIT, C_BATTERY_DISCHARGE_LIMIT, ErrorCode, Restrictions, Flags
 
 class MultiRsDevice(EssDevice):
 	@property
@@ -37,11 +37,10 @@ class MultiRsDevice(EssDevice):
 		self.service.set_value_async('/Ess/DisableDischarge', 0)
 		self.service.set_value_async('/Ess/DisableCharge', 0)
 		self.service.set_value_async('/Ess/UseInverterPowerSetpoint', 0)
-		fast_charge_requested = Flags.FASTCHARGE in flags
 		batteryimport = Restrictions.GRID2BAT not in restrictions
 
-		# if fastcharge is requested, use the maximum power allowed as per user definition.
-		if fast_charge_requested:
+		# The RS has no open-ended charge like ForceCharge, so fast charge always runs at the configured limit.
+		if Flags.FASTCHARGE in flags:
 			rate = C_BATTERY_CHARGE_LIMIT.current_value * 1000.0 * self._dynamic_ess.oneway_efficiency
 
 		#if we have a grid2bat restriction, the maximum amount we can charge is solar.
@@ -51,28 +50,7 @@ class MultiRsDevice(EssDevice):
 			rate = min(rate, (self.pvpower or 0) + (self.acpv or 0) * self._dynamic_ess.oneway_efficiency)
 
 		# we now have to translate the dc_rate into a ac_setpoint.
-
-		# In an unrestricted case, we just feedin everything, keep consumption - plus, what we actually want to flow TO the battery.
-		# efficiency conversion needs to be applied based on the actual direction of the power flow.
-		# when dcpv exceeds the requested battery rate, the surplus flows DC-to-AC and is multiplied by efficiency;
-		# the final grid setpoint also includes AC-PV and consumption, so it can still be positive.
-		setpoint = max(rate - (self.pvpower or 0), 0) / self._dynamic_ess.oneway_efficiency \
-				 + min(rate - (self.pvpower or 0), 0) * self._dynamic_ess.oneway_efficiency \
-				 - (self.acpv or 0) \
-				 + (self.consumption or 0)
-
-		#- If Feedin is restricted, setpoint is not allowed to be negative.
-		#this needs to be checked for charge cases as well, because a low chargerate may cause feedin.
-		if not allow_feedin:
-			setpoint = max(0, setpoint)
-
-		#finally, make sure we stay within user configured grid bounds with our request.
-		if setpoint < 0:
-			setpoint = max(setpoint, C_GRID_EXPORT_LIMIT.current_value * -1000.0)
-		elif setpoint > 0:
-			setpoint = min(setpoint, C_GRID_IMPORT_LIMIT.current_value * 1000.0)
-
-		#done, request the desired setpoint.
+		setpoint = self._calculate_ac_setpoint(rate, allow_feedin)
 		self.service.set_value_async('/Ess/AcPowerSetpoint', setpoint)
 		return rate
 
@@ -94,21 +72,8 @@ class MultiRsDevice(EssDevice):
 		if not batteryexport:
 			rate = max(rate, -(self.consumption or 0) / self._dynamic_ess.oneway_efficiency)
 
-		#In an unrestricted case, we just feedin everything, keep consumption
-		# rate should be feedin, but since rate is negative has to go in positive.
-		setpoint = - (self.acpv or 0) - ((self.pvpower or 0) * self._dynamic_ess.oneway_efficiency) + ((self.consumption or 0) + rate * self._dynamic_ess.oneway_efficiency)
-
-		#- If Feedin is restricted, setpoint is not allowed to be negative.
-		if not allow_feedin:
-			setpoint = max(0, setpoint)
-
-		#finally, make sure we stay within user configured bounds with our request.
-		if setpoint < 0:
-			setpoint = max(setpoint, C_GRID_EXPORT_LIMIT.current_value * -1000.0)
-		elif setpoint > 0:
-			setpoint = min(setpoint, C_GRID_IMPORT_LIMIT.current_value * 1000.0)
-
-		#done, request the desired setpoint.
+		# rate is negative here, so all dcpv and the battery discharge leave through the inverter.
+		setpoint = self._calculate_ac_setpoint(rate, allow_feedin)
 		self.service.set_value_async('/Ess/AcPowerSetpoint', setpoint)
 		return rate
 
@@ -122,9 +87,9 @@ class MultiRsDevice(EssDevice):
 
 		#finally, make sure we stay within user configured bounds with our request.
 		if acps < 0:
-			acps = max(acps, C_GRID_EXPORT_LIMIT.current_value * -1000.0)
+			acps = max(acps, -self.effective_grid_export_limit)
 		elif acps > 0:
-			acps = min(acps, C_GRID_IMPORT_LIMIT.current_value * 1000.0)
+			acps = min(acps, self.effective_grid_import_limit)
 
 		self.service.set_value_async('/Ess/AcPowerSetpoint', acps)
 
